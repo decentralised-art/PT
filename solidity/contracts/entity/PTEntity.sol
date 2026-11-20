@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0
 pragma solidity >=0.8.2 <0.9.0;
 
+import "../error/Error.sol";
+
 /// @notice Entity kind ids. The values match the ordinals of IRegistry.EntityKind,
 /// which is the on-chain and off-chain wire form.
 library PTEntityKind
@@ -31,7 +33,7 @@ interface IPTEntity
 
 abstract contract PTEntityBase is IPTEntity
 {
-    uint64 internal constant PT_ENTITY_VERSION = 1;
+    uint64 internal constant PT_ENTITY_VERSION = 3;
 
     string internal _name;
 
@@ -40,9 +42,14 @@ abstract contract PTEntityBase is IPTEntity
 
     constructor(string memory name_, bytes32 contentHash_, bytes32 metadataHash_)
     {
-        require(bytes(name_).length != 0, "name is empty");
-        require(contentHash_ != bytes32(0), "content hash is zero");
-        require(metadataHash_ != bytes32(0), "metadata hash is zero");
+        _initializeEntity(name_, contentHash_, metadataHash_);
+    }
+
+    function _initializeEntity(string memory name_, bytes32 contentHash_, bytes32 metadataHash_) internal
+    {
+        if(bytes(name_).length == 0) revert EmptyEntityName();
+        if(contentHash_ == bytes32(0)) revert ZeroContentHash();
+        if(metadataHash_ == bytes32(0)) revert ZeroMetadataHash();
 
         _name = name_;
         _contentHash = contentHash_;

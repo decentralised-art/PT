@@ -8,6 +8,8 @@ import "../condition/ICondition.sol";
 
 interface IConnector is IPTEntity
 {
+    function definitionHash() external view returns (bytes32);
+    function executionHash() external view returns (bytes32);
     /// @notice The registry this connector resolves its dependencies in.
     function registry() external view returns (address);
 

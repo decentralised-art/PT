@@ -57,8 +57,8 @@ interface IRunner
 
 contract Runner is IRunner, OwnableBase
 {
-    bytes32 private constant _PROTOCOL_ID = keccak256("hypermusic.pt");
-    uint64 private constant _PROTOCOL_VERSION = 1;
+    bytes32 private constant _PROTOCOL_ID = keccak256("decentralised.art.pt");
+    uint64 private constant _PROTOCOL_VERSION = 3;
 
     function initialize() external initializer {
         __OwnableBase_init(msg.sender);
@@ -691,8 +691,9 @@ contract Runner is IRunner, OwnableBase
     /// `registryAddr`, and every dependency is resolved by the connector in its own registry.
     function gen(address registryAddr, string memory name, uint32 particlesCount, PositionedRunningInstance[] memory dynamicRi) external view returns (Particles[] memory)
     {
-        require(particlesCount > 0, "number of particles must be greater than 0");
-        require(IRegistry(registryAddr).containsConnector(name), "cannot find connector");
+        if(particlesCount == 0) revert InvalidParticlesCount();
+        IConnector connector = IConnector(IRegistry(registryAddr).resolve(IRegistry.EntityKind.Connector, name));
+        if(address(connector) == address(0)) revert RunnerConnectorMissing();
 
         for(uint32 i = 1; i < dynamicRi.length; ++i)
         {
@@ -708,7 +709,6 @@ contract Runner is IRunner, OwnableBase
             }
         }
 
-        IConnector connector = IRegistry(registryAddr).getConnector(name);
 
         uint32 numberOfScalars = connector.getScalarsCount();
         assert(numberOfScalars > 0);

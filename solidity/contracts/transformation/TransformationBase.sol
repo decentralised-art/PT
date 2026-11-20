@@ -46,7 +46,7 @@ abstract contract TransformationBase is ITransformation, PTEntityBase
 
     function run(uint32 x, uint32[] calldata args) external view virtual returns (uint32)
     {
-        require(args.length == _argc, "wrong number of arguments");
+        if(args.length != _argc) revert ArgumentCountMismatch();
         return _runImpl(x, args);
     }
 
@@ -59,7 +59,7 @@ abstract contract TransformationBase is ITransformation, PTEntityBase
     function runRange(uint32 startX, uint32 /*startOp*/, uint32 count, uint32[] calldata args)
         external view virtual returns (uint32[] memory)
     {
-        require(args.length == _argc, "wrong number of arguments");
+        if(args.length != _argc) revert ArgumentCountMismatch();
 
         uint32[] memory space = new uint32[](count);
         if(count == 0)
@@ -88,7 +88,7 @@ abstract contract TransformationBase is ITransformation, PTEntityBase
     function runAt(uint32 startX, uint32 /*startOp*/, uint32[] calldata opOffsets, uint32[] calldata args)
         external view virtual returns (uint32[] memory)
     {
-        require(args.length == _argc, "wrong number of arguments");
+        if(args.length != _argc) revert ArgumentCountMismatch();
 
         uint256 length = opOffsets.length;
         uint32[] memory out = new uint32[](length);
@@ -100,26 +100,23 @@ abstract contract TransformationBase is ITransformation, PTEntityBase
         uint32[] memory argsMem = args;
         uint256 maxOffset = uint256(opOffsets[length - 1]);
         uint32 x = startX;
-        uint256 nextOutIndex = 0;
-
-        // Emit any prefix of zero-offset entries before stepping.
-        while(nextOutIndex < length && opOffsets[nextOutIndex] == 0)
+        uint256 step = 0;
+        uint256 outputId = 0;
+        while(outputId < length)
         {
-            out[nextOutIndex] = x;
-            unchecked { ++nextOutIndex; }
-        }
-
-        for(uint256 step = 1; step <= maxOffset && nextOutIndex < length;)
-        {
-            x = _runImpl(x, argsMem);
-            // Inner while preserves duplicate-offset semantics: multiple
-            // requested offsets at the same step all receive `x`.
-            while(nextOutIndex < length && opOffsets[nextOutIndex] == step)
+            uint256 offset = opOffsets[outputId];
+            // The final offset bounds evaluation; an unreachable offset leaves the remaining outputs zero.
+            uint256 stop = offset >= step && offset <= maxOffset ? offset : maxOffset;
+            while(step < stop)
             {
-                out[nextOutIndex] = x;
-                unchecked { ++nextOutIndex; }
+                x = _runImpl(x, argsMem);
+                unchecked { ++step; }
             }
-            unchecked { ++step; }
+            if(offset != step) break;
+            do {
+                out[outputId] = x;
+                unchecked { ++outputId; }
+            } while(outputId < length && opOffsets[outputId] == step);
         }
         return out;
     }
