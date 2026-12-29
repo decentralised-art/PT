@@ -4,120 +4,59 @@ pragma solidity >=0.8.2 <0.9.0;
 import "./ITransformation.sol";
 import "../entity/PTEntity.sol";
 
-/// @dev Future optimization (not yet implemented):
+/// @notice Base of every generated transformation. The generated contract supplies `identity`,
+/// the argument count and the step `_runImpl`; its kind, name and argument count are constants
+/// of its code.
 ///
-/// For transformations whose author knows them to be linear or affine
-/// (e.g. `return x + K;` for constant K, or more generally
-/// `return a * x + b;` with constants), an *opt-in* override of
-/// `runAt` / `runRange` can compute the sampled space in O(K) where
-/// K = output length, instead of the default O(maxOffset). The base
-/// class deliberately does **not** infer linearity from `sol_src` —
-/// transformations may be arbitrary EVM code with control flow and
-/// side effects — so the speedup must be authored explicitly.
-///
-/// To opt in, override `runAt` (and optionally `runRange`) in the
-/// concrete contract and emit values directly. The on-chain `Runner`
-/// always dispatches through the public ABI, so this override is
-/// picked up automatically.
+/// @dev A transformation whose author knows it to be linear or affine (e.g. `return x + K;`)
+/// could evaluate `runAt` in O(outputs) instead of O(steps) by overriding it. The base does not
+/// infer linearity from the user's body, which may be arbitrary EVM code.
 abstract contract TransformationBase is ITransformation, PTEntityBase
 {
-    uint32 internal _argc;
+    constructor(bytes32 contentHash_) PTEntityBase(contentHash_) {}
 
-    constructor(string memory name, uint32 argc, bytes32 contentHash_, bytes32 metadataHash_)
-        PTEntityBase(name, contentHash_, metadataHash_)
-    {
-        _argc = argc;
-    }
+    /// @dev The argument count; the generated contract returns it as a literal.
+    function getArgsCount() public pure virtual override returns (uint32);
 
-    function ptKind() external pure virtual override returns (uint8)
-    {
-        return PTEntityKind.TRANSFORMATION;
-    }
-
-    function getArgsCount() external view returns(uint32)
-    {
-        return _argc;
-    }
-
-    /// @dev Concrete transformation body. Generated contracts override
-    /// this with the user-supplied `sol_src` expression. Internal so
-    /// the loops in run/runRange/runAt do not pay per-step CALL costs.
+    /// @dev Concrete transformation body. Generated contracts override this with the
+    /// user-supplied `sol_src`. Internal so the loop in runAt pays no per-step CALL.
     function _runImpl(uint32 x, uint32[] memory args) internal view virtual returns (uint32);
 
     function run(uint32 x, uint32[] calldata args) external view virtual returns (uint32)
     {
-        if(args.length != _argc) revert ArgumentCountMismatch();
+        if(args.length != getArgsCount()) revert ArgumentCountMismatch();
         return _runImpl(x, args);
     }
 
-    /// @dev Contiguous iterative evaluation: returns
-    ///      [startX, run(startX), run(run(startX)), ...] of length count.
-    /// All iterations happen inside this single CALL frame and dispatch
-    /// to the internal `_runImpl`, so no per-step external CALL is paid.
-    /// Counter arithmetic is `unchecked` because `i` is bounded above by
-    /// the caller-supplied `count` (uint32) and cannot wrap.
-    function runRange(uint32 startX, uint32 /*startOp*/, uint32 count, uint32[] calldata args)
-        external view virtual returns (uint32[] memory)
+    /// @dev Evaluates within this CALL frame. An offset that goes backwards or lies past the last
+    /// offset stops evaluation at the last offset, and the remaining outputs stay zero.
+    function runAt(uint32 startX, uint32 count, uint32[] calldata opOffsets, uint32[] calldata args)
+        external view virtual returns (uint32[] memory out)
     {
-        if(args.length != _argc) revert ArgumentCountMismatch();
-
-        uint32[] memory space = new uint32[](count);
-        if(count == 0)
-        {
-            return space;
-        }
-
+        if(args.length != getArgsCount()) revert ArgumentCountMismatch();
         uint32[] memory argsMem = args;
-        uint256 ctLen = count;
         uint32 x = startX;
-        space[0] = x;
-        for(uint256 i = 1; i < ctLen;)
-        {
-            x = _runImpl(x, argsMem);
-            space[i] = x;
-            unchecked { ++i; }
-        }
-        return space;
-    }
-
-    /// @dev Sparse evaluator. `opOffsets` MUST be sorted in non-decreasing
-    /// order. Output length equals opOffsets.length, but the internal
-    /// iteration depth is `opOffsets[last]` rather than allocating a full
-    /// space array. Concrete transformations with closed-form semantics
-    /// may override this with O(K) evaluation where K = opOffsets.length.
-    function runAt(uint32 startX, uint32 /*startOp*/, uint32[] calldata opOffsets, uint32[] calldata args)
-        external view virtual returns (uint32[] memory)
-    {
-        if(args.length != _argc) revert ArgumentCountMismatch();
-
         uint256 length = opOffsets.length;
-        uint32[] memory out = new uint32[](length);
         if(length == 0)
         {
+            out = new uint32[](count);
+            for(uint256 i = 0; i < count; ++i)
+            {
+                if(i != 0) x = _runImpl(x, argsMem);
+                out[i] = x;
+            }
             return out;
         }
-
-        uint32[] memory argsMem = args;
-        uint256 maxOffset = uint256(opOffsets[length - 1]);
-        uint32 x = startX;
+        out = new uint32[](length);
+        uint256 maxOffset = opOffsets[length - 1];
         uint256 step = 0;
-        uint256 outputId = 0;
-        while(outputId < length)
+        for(uint256 i = 0; i < length; ++i)
         {
-            uint256 offset = opOffsets[outputId];
-            // The final offset bounds evaluation; an unreachable offset leaves the remaining outputs zero.
-            uint256 stop = offset >= step && offset <= maxOffset ? offset : maxOffset;
-            while(step < stop)
-            {
-                x = _runImpl(x, argsMem);
-                unchecked { ++step; }
-            }
+            uint256 offset = opOffsets[i];
+            uint256 stop = offset < step || offset > maxOffset ? maxOffset : offset;
+            for(; step < stop; ++step) x = _runImpl(x, argsMem);
             if(offset != step) break;
-            do {
-                out[outputId] = x;
-                unchecked { ++outputId; }
-            } while(outputId < length && opOffsets[outputId] == step);
+            out[i] = x;
         }
-        return out;
     }
 }

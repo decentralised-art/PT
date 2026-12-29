@@ -4,36 +4,29 @@ import "./IRegistry.sol";
 import "../error/Error.sol";
 import "../entity/PTEntity.sol";
 import "../ownable/OwnableBase.sol";
-import "../connector/ConnectorInstance.sol";
+import "../connector/ConnectorBase.sol";
+import "@openzeppelin/contracts/proxy/Clones.sol";
 import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 
 contract RegistryBase is IRegistry, OwnableBase, ReentrancyGuard {
-    bytes32 private constant _PROTOCOL_ID = keccak256("decentralised.art.pt");
-    uint64 private constant _PROTOCOL_VERSION = 3;
     address private immutable _connectorImplementation = address(new ConnectorBase());
-    struct Entry { address entity; address owner; }
-    mapping(bytes32 => Entry) private _entries;
-    bool private _publishingOpen;
-    function initialize() external initializer { __OwnableBase_init(msg.sender); }
-    function protocolId() external pure returns(bytes32) { return _PROTOCOL_ID; }
-    function protocolVersion() external pure returns(uint64) { return _PROTOCOL_VERSION; }
+    /// A connector carries its author in its code, so its entry leaves `author` zero.
+    struct Entry { address entity; address author; }
+    // Internal, with _key, so a derived registry can manage entries.
+    mapping(bytes32 => Entry) internal _entries;
+    function protocolId() external pure returns(bytes32) { return PT_PROTOCOL_ID; }
+    function protocolVersion() external pure returns(uint64) { return PT_ENTITY_VERSION; }
     function connectorImplementation() external view returns(address) { return _connectorImplementation; }
-    function publishingOpen() external view returns(bool) { return _publishingOpen; }
-    function _key(EntityKind kind, string calldata name) private pure returns(bytes32) {
+    /// @dev The entry key, which is also the CREATE2 salt of the entity published under it.
+    function _key(EntityKind kind, string calldata name) internal pure returns(bytes32) {
         return keccak256(abi.encode(kind,keccak256(bytes(name))));
     }
     function resolve(EntityKind kind, string calldata name) external view returns(address) { return _entries[_key(kind,name)].entity; }
-    function ownerOf(EntityKind kind, string calldata name) external view returns(address) { return _entries[_key(kind,name)].owner; }
 
-    /// @dev A connector of this protocol version identifies its execution by its definition
-    /// and implementation. Every other entity, a connector reporting another protocol
-    /// version included, is identified by its runtime code.
-    function executionHash(EntityKind kind, string calldata name) external view returns(bytes32) {
-        address entity = _entries[_key(kind,name)].entity;
-        if(entity == address(0)) return bytes32(0);
-        if(kind == EntityKind.Connector && IPTEntity(entity).ptVersion() == _PROTOCOL_VERSION)
-            return IConnector(entity).executionHash();
-        return entity.codehash;
+    /// @dev An unregistered connector name reads the empty code of the zero address, so its author is zero.
+    function authorOf(EntityKind kind, string calldata name) external view returns(address) {
+        Entry memory entry = _entries[_key(kind,name)];
+        return kind == EntityKind.Connector ? ConnectorLayout.author(entry.entity) : entry.author;
     }
 
     function _revertRegistered(EntityKind kind, string calldata name) private pure {
@@ -44,23 +37,15 @@ contract RegistryBase is IRegistry, OwnableBase, ReentrancyGuard {
     }
 
     /// @dev Deploys the entity with CREATE2 and proves that the deployed runtime carries the
-    /// published identity. Nothing here trusts the constructor: every check runs after
-    /// CREATE2 returns, when the runtime code exists and the getters are callable.
+    /// published identity. Nothing here trusts the constructor: the check runs after CREATE2
+    /// returns, when the runtime code exists and `identity` is callable.
     function _deployEntity(
         bytes calldata creationCode,
-        Publication calldata publication
+        Publication calldata publication,
+        bytes32 salt
     ) private returns (address entityAddr)
     {
         if(creationCode.length == 0) revert EmptyCreationCode();
-        if(publication.kind == EntityKind.Connector) _validateConnectorCreationCode(creationCode);
-
-        bytes32 salt = keccak256(abi.encode(
-            address(this),
-            uint8(publication.kind),
-            keccak256(bytes(publication.name)),
-            msg.sender,
-            publication.contentHash,
-            publication.salt));
 
         bytes memory code = creationCode;
         // Reads only the bytes Solidity allocated for `code`, which lets the via-IR
@@ -72,86 +57,45 @@ contract RegistryBase is IRegistry, OwnableBase, ReentrancyGuard {
         if(entityAddr == address(0)) revert EntityDeploymentFailed();
         if(entityAddr.code.length == 0) revert EmptyRuntimeCode();
 
-        IPTEntity entity = IPTEntity(entityAddr);
-        if(entity.ptKind() != uint8(publication.kind)) revert EntityKindMismatch();
-        if(entity.ptVersion() != _PROTOCOL_VERSION) revert EntityProtocolVersionMismatch();
-        if(keccak256(bytes(entity.getName())) != keccak256(bytes(publication.name))) revert EntityNameMismatch();
-        if(entity.contentHash() != publication.contentHash) revert EntityContentHashMismatch();
-        if(entity.metadataHash() != publication.metadataHash) revert EntityMetadataHashMismatch();
+        (uint8 kind, uint64 version, string memory name, bytes32 content) = IPTEntity(entityAddr).identity();
+        if(kind != uint8(publication.kind)) revert EntityKindMismatch();
+        if(version != PT_ENTITY_VERSION) revert EntityProtocolVersionMismatch();
+        if(keccak256(bytes(name)) != keccak256(bytes(publication.name))) revert EntityNameMismatch();
+        if(content != publication.contentHash) revert EntityContentHashMismatch();
     }
 
-    function _validateConnectorCreationCode(bytes calldata creationCode) private view
-    {
-        bytes memory prefix = type(ConnectorInstance).creationCode;
-        if(creationCode.length < prefix.length || keccak256(creationCode[:prefix.length]) != keccak256(prefix))
-            revert ConnectorCreationCodeMismatch();
-        (address registryAddr, bytes32 content, bytes32 metadata, ConnectorDefinition memory definition) =
-            abi.decode(creationCode[prefix.length:], (address, bytes32, bytes32, ConnectorDefinition));
-        if(registryAddr != address(this)) revert ConnectorRegistryMismatch();
-        if(keccak256(creationCode[prefix.length:]) != keccak256(abi.encode(registryAddr, content, metadata, definition)))
-            revert ConnectorDefinitionMismatch();
-    }
-
-    /// @notice Deploys `creationCode` with CREATE2 and registers it under the publication's
-    /// kind and name, owned by the sender. The entity address is
-    /// CREATE2(this, keccak256(abi.encode(this, kind, keccak256(name), sender, contentHash, salt)), keccak256(creationCode)).
-    function publish(bytes calldata creationCode, Publication calldata publication)
-        external nonReentrant returns(address entityAddr) {
-        if(!_publishingOpen) revert PublishingClosed();
-        bytes32 key = _key(publication.kind,publication.name);
+    function _checkPublication(Publication calldata publication) private view returns(bytes32 key) {
+        key = _key(publication.kind,publication.name);
         if(_entries[key].entity != address(0)) _revertRegistered(publication.kind,publication.name);
         if(bytes(publication.name).length == 0) revert EmptyEntityName();
         if(publication.contentHash == bytes32(0)) revert ZeroContentHash();
-        if(publication.metadataHash == bytes32(0)) revert ZeroMetadataHash();
-        entityAddr = _deployEntity(creationCode,publication);
-        if(publication.kind == EntityKind.Connector) {
-            IConnector connector = IConnector(entityAddr);
-            if(connector.registry() != address(this)) revert ConnectorRegistryMismatch();
-            uint32 scalars = connector.getScalarsCount();
-            if(scalars == 0) revert ConnectorHasNoScalars();
-            if(scalars != connector.getOpenSlotsCount()) revert ConnectorScalarsOpenSlotsMismatch();
-            connector.getScalarHash(0);
-        }
+    }
+
+    /// @notice Deploys a transformation or condition from `creationCode` with CREATE2 and registers
+    /// it under the publication's kind and name, authored by the sender. The entity address is
+    /// CREATE2(this, keccak256(abi.encode(kind, keccak256(name))), keccak256(creationCode)).
+    function publish(bytes calldata creationCode, Publication calldata publication)
+        external nonReentrant returns(address entityAddr) {
+        if(publication.kind == EntityKind.Connector) revert EntityKindMismatch();
+        bytes32 key = _checkPublication(publication);
+        entityAddr = _deployEntity(creationCode,publication,key);
         _entries[key] = Entry(entityAddr,msg.sender);
-        emit EntityPublished(msg.sender,publication.kind,publication.name,entityAddr,
-            publication.contentHash,publication.metadataHash,entityAddr.codehash,publication.salt);
+        emit EntityPublished(msg.sender,publication.kind,publication.name,entityAddr,publication.contentHash);
     }
 
-    /// @notice Registers entities deployed outside this registry, each under a name that is
-    /// still free. Each entity must report the kind and name it is registered under.
-    function importEntities(ImportedEntity[] calldata entities) external isOwner {
-        for(uint256 i = 0; i < entities.length; ++i) {
-            ImportedEntity calldata imported = entities[i];
-            if(imported.owner == address(0)) revert ZeroOwner();
-            bytes32 key = _key(imported.kind,imported.name);
-            if(_entries[key].entity != address(0)) _revertRegistered(imported.kind,imported.name);
-            IPTEntity entity = IPTEntity(imported.entity);
-            if(entity.ptKind() != uint8(imported.kind)) revert EntityKindMismatch();
-            if(keccak256(bytes(entity.getName())) != keccak256(bytes(imported.name))) revert EntityNameMismatch();
-            _entries[key] = Entry(imported.entity,imported.owner);
-            emit EntityImported(imported.kind,imported.name,imported.entity,imported.owner,imported.origin);
-        }
-    }
-
-    /// @notice Opens publish. One-way: names registered by importEntities before it cannot
-    /// be taken by a publication racing the import.
-    function openPublishing() external isOwner { _publishingOpen = true; }
-
-    function clear(EntityKind kind, string calldata name) external {
-        bytes32 key = _key(kind,name);
-        Entry memory entry = _entries[key];
-        if(entry.entity == address(0)) revert EntityMissing();
-        if(msg.sender != entry.owner) revert NotEntityOwner();
-        delete _entries[key];
-        emit EntityCleared(kind,name,entry.entity,msg.sender,entry.owner);
-    }
-    function changeEntityOwner(EntityKind kind, string calldata name, address newOwner) external {
-        if(newOwner == address(0)) revert ZeroOwner();
-        Entry storage entry = _entries[_key(kind,name)];
-        if(entry.entity == address(0)) revert EntityMissing();
-        if(msg.sender != entry.owner) revert NotEntityOwner();
-        address oldOwner = entry.owner;
-        entry.owner = newOwner;
-        emit EntityOwnerChanged(kind,name,entry.entity,oldOwner,newOwner);
+    /// @notice Publishes a connector authored by the sender: an EIP-1167 clone of the connector
+    /// implementation whose code ends with the args the implementation's `build` returns for
+    /// `definition` (see ConnectorBase). Dependency i of the definition must be the entity registered
+    /// under `dependencyNames[i]`. The salt is the one `publish` uses. Like `publish` it is
+    /// nonReentrant, so the constructor of an entity `publish` deploys cannot publish a connector.
+    function publishConnector(Publication calldata publication, bytes calldata definition, string[] calldata dependencyNames)
+        external nonReentrant returns(address entityAddr) {
+        if(publication.kind != EntityKind.Connector) revert EntityKindMismatch();
+        bytes32 key = _checkPublication(publication);
+        bytes memory args = ConnectorBase(_connectorImplementation).build(address(this),msg.sender,
+            publication.name,publication.contentHash,definition,dependencyNames);
+        entityAddr = Clones.cloneDeterministicWithImmutableArgs(_connectorImplementation,args,key);
+        _entries[key].entity = entityAddr;
+        emit EntityPublished(msg.sender,publication.kind,publication.name,entityAddr,publication.contentHash);
     }
 }

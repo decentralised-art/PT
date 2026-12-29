@@ -25,8 +25,8 @@ abstract contract OwnableBase is IOwnable, Initializable, UUPSUpgradeable
         _disableInitializers();
     }
 
-    function __OwnableBase_init(address owner_) internal onlyInitializing {
-        _setOwner(owner_);
+    function initialize() external initializer {
+        _setOwner(msg.sender);
     }
 
     function changeOwner(address newOwner) external isOwner {
