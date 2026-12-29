@@ -2,6 +2,7 @@
 pragma solidity >=0.8.2 <0.9.0;
 
 import "./IOwnable.sol";
+import "../error/Error.sol";
 import "@openzeppelin/contracts/proxy/utils/Initializable.sol";
 import "@openzeppelin/contracts/proxy/utils/UUPSUpgradeable.sol";
 
@@ -15,7 +16,7 @@ abstract contract OwnableBase is IOwnable, Initializable, UUPSUpgradeable
 
     // modifier to check if caller is owner
     modifier isOwner() {
-        require(msg.sender == _owner, "Caller is not owner");
+        if(msg.sender != _owner) revert NotOwner();
         _;
     }
 
@@ -24,8 +25,8 @@ abstract contract OwnableBase is IOwnable, Initializable, UUPSUpgradeable
         _disableInitializers();
     }
 
-    function __OwnableBase_init(address owner_) internal onlyInitializing {
-        _setOwner(owner_);
+    function initialize() external initializer {
+        _setOwner(msg.sender);
     }
 
     function changeOwner(address newOwner) external isOwner {
@@ -33,7 +34,7 @@ abstract contract OwnableBase is IOwnable, Initializable, UUPSUpgradeable
     }
 
     function _setOwner(address newOwner) private {
-        require(newOwner != address(0), "owner is zero");
+        if(newOwner == address(0)) revert ZeroOwner();
         emit OwnerSet(_owner, newOwner);
         _owner = newOwner;
     }

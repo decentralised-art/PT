@@ -4,11 +4,8 @@ pragma solidity >=0.8.2 <0.9.0;
 
 import "../entity/PTEntity.sol";
 
-interface ICondition is IPTEntity
+interface ICondition is IPTCallable
 {
-    /// @notice Get number of arguments for condition
-    function getArgsCount() external view returns(uint32);
-
     /// @notice Checks condition.
     ///
     /// @param args Array containing arguments for this condition.

@@ -4,23 +4,9 @@ pragma solidity >=0.8.2 <0.9.0;
 import "./ICondition.sol";
 import "../entity/PTEntity.sol";
 
+/// @notice Base of every generated condition. The generated contract supplies `identity`, the
+/// argument count and `check`; its kind, name and argument count are constants of its code.
 abstract contract ConditionBase is ICondition, PTEntityBase
 {
-    uint32 private _argc;
-
-    constructor(string memory name, uint32 argc, bytes32 contentHash_, bytes32 metadataHash_)
-        PTEntityBase(name, contentHash_, metadataHash_)
-    {
-        _argc = argc;
-    }
-
-    function ptKind() external pure virtual override returns (uint8)
-    {
-        return PTEntityKind.CONDITION;
-    }
-
-    function getArgsCount() external view returns(uint32)
-    {
-        return _argc;
-    }
+    constructor(bytes32 contentHash_) PTEntityBase(contentHash_) {}
 }
